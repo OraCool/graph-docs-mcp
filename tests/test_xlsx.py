@@ -386,3 +386,41 @@ def test_quoted_sheet_with_double_quote_ok():
     s1 = sheet(name='Q"t', rows=[["k"], [1]])
     s2 = sheet(name="G", rows=[["v"], ["='Q\"t'!A2*2"]], formulas=True)
     build_xlsx([SheetSpec.model_validate(s1), SheetSpec.model_validate(s2)])
+
+
+# --- automatic row height for wrapped text (0.2.1) ---------------------------------------------------------------
+
+
+def test_wrapped_long_text_gets_taller_row_and_top_alignment():
+    long = "word " * 60  # ~300 chars into a 30-wide column -> several lines
+    wb = read(build_xlsx([sheet(header=False, rows=[["a", long], ["b", "short"]], column_widths=[10, 30],
+                                styles=[{"range": "B1:B2", "wrap": True}])]))
+    ws = wb["Summary"]
+    assert ws.row_dimensions[1].height is not None and ws.row_dimensions[1].height >= 5 * 12
+    assert ws["B1"].alignment.vertical == "top" and ws["B1"].alignment.wrap_text
+    assert ws["A1"].alignment.vertical == "top"  # neighbours in the row align with it
+    assert ws.row_dimensions[2].height is None  # one line: Excel default height kept
+
+
+def test_wrapped_header_row_grows_for_narrow_columns():
+    wb = read(build_xlsx([sheet(header=False, rows=[["Оплатили всё к дате", "x"]], column_widths=[9, 9],
+                                styles=[{"range": "A1:B1", "wrap": True, "bold": True}])]))
+    assert wb["Summary"].row_dimensions[1].height >= 2 * 12
+
+
+def test_explicit_newlines_count_as_lines():
+    wb = read(build_xlsx([sheet(header=False, rows=[["one\ntwo\nthree"]], column_widths=[40],
+                                styles=[{"range": "A1", "wrap": True}])]))
+    assert wb["Summary"].row_dimensions[1].height >= 3 * 12
+
+
+def test_unwrapped_and_formula_cells_do_not_change_height():
+    wb = read(build_xlsx([sheet(header=False, formulas=True, rows=[["x" * 500, "=SUM(1,2)"]], column_widths=[10, 5],
+                                styles=[{"range": "B1", "wrap": True}])]))
+    assert wb["Summary"].row_dimensions[1].height is None
+
+
+def test_row_height_is_capped_at_excel_maximum():
+    wb = read(build_xlsx([sheet(header=False, rows=[["x " * 10000]], column_widths=[2],
+                                styles=[{"range": "A1", "wrap": True}])]))
+    assert wb["Summary"].row_dimensions[1].height <= 409

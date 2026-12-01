@@ -283,6 +283,7 @@ def build_xlsx(sheets: list[SheetSpec]) -> bytes:
                 )
             if spec.autofilter:
                 ws.auto_filter.ref = spec.autofilter
+            _fit_wrapped_rows(ws, spec)
         buf = io.BytesIO()
         wb.save(buf)
     except DocsError:
@@ -290,6 +291,53 @@ def build_xlsx(sheets: list[SheetSpec]) -> bytes:
     except Exception as e:  # e.g. illegal control characters in a string
         raise DocsError("fields_mismatch", f"the table cannot be written ({type(e).__name__})") from None
     return buf.getvalue()
+
+
+MAX_ROW_HEIGHT = 409.0  # Excel's limit, points
+_DEFAULT_COL_WIDTH = 8.43
+
+
+def _wrapped_lines(text: str, chars_per_line: int) -> int:
+    """Greedy word wrap estimate; errs on the side of more lines so text is not cut off."""
+    lines = 0
+    for para in text.split("\n"):
+        n, cur = 1, 0
+        for word in para.split():
+            w = len(word)
+            if cur and cur + 1 + w > chars_per_line:
+                n, cur = n + 1, 0
+            if w > chars_per_line:
+                n += (cur + w - 1) // chars_per_line
+                cur = (cur + w) % chars_per_line or chars_per_line
+            else:
+                cur = cur + 1 + w if cur else w
+        lines += n
+    return lines
+
+
+def _fit_wrapped_rows(ws: Any, spec: SheetSpec) -> None:
+    """Excel keeps the default row height for generated files, so wrapped text shows only one line.
+    Size each row to its longest wrapped text cell and align that row's cells to the top."""
+    base = spec.font_size or 11.0
+    for row in ws.iter_rows():
+        lines, size = 1, base
+        for cell in row:
+            v = cell.value
+            if not isinstance(v, str) or cell.data_type == "f" or not cell.alignment.wrap_text:
+                continue
+            sz = float(cell.font.sz or base)
+            width = ws.column_dimensions[cell.column_letter].width or _DEFAULT_COL_WIDTH
+            per_line = max(1, int(width * 10.0 / sz * (0.9 if cell.font.b else 1.0)))
+            n = _wrapped_lines(v, per_line)
+            if n > lines or (n == lines and sz > size):
+                lines, size = n, sz
+        if lines < 2:
+            continue
+        ws.row_dimensions[row[0].row].height = min(MAX_ROW_HEIGHT, round(lines * size * 1.3 + 2, 1))
+        for cell in row:
+            if cell.value is not None or cell.has_style:
+                a = cell.alignment
+                cell.alignment = Alignment(horizontal=a.horizontal, vertical="top", wrap_text=a.wrap_text)
 
 
 def _apply_style(ws: Any, st: RangeStyle, spec: SheetSpec) -> None:
@@ -311,4 +359,4 @@ def _apply_style(ws: Any, st: RangeStyle, spec: SheetSpec) -> None:
             if st.number_format:
                 cell.number_format = st.number_format
             if st.wrap is not None:
-                cell.alignment = Alignment(wrap_text=st.wrap)
+                cell.alignment = Alignment(horizontal=cell.alignment.horizontal, wrap_text=st.wrap)
