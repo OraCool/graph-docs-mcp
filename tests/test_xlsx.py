@@ -192,3 +192,197 @@ async def test_cheap_checks_run_before_build(tools, monkeypatch):
     assert j(await tools.docs_write_xlsx("Out/a.csv", [sheet()]))["error"] == "invalid_path"
     assert j(await tools.docs_write_xlsx("Out/a.xlsx", [sheet()], if_match=""))["error"] == "changed_since_read"
     assert j(await tools.docs_write_xlsx("Out/TPL_a.xlsx", [sheet()], if_match='"e"'))["error"] == "protected"
+
+
+# --- formulas and formatting (0.2.0) ---
+
+
+def test_formulas_off_by_default_keep_text():
+    wb = read(build_xlsx([SheetSpec.model_validate(sheet(rows=[["A"], ["=1+1"]]))]))
+    c = wb["Summary"]["A2"]
+    assert c.value == "=1+1" and c.data_type == "s"
+
+
+def test_formulas_on_writes_formula():
+    s = sheet(rows=[["A", "B"], [2, "=A2*3"], ["x", "=IF(N(A2)>0,\"ok\",\"no\")"]], formulas=True)
+    ws = read(build_xlsx([SheetSpec.model_validate(s)]))["Summary"]
+    assert ws["B2"].value == "=A2*3" and ws["B2"].data_type == "f"
+    assert ws["B3"].data_type == "f"
+
+
+def test_formula_cross_sheet_reference_allowed():
+    s1 = sheet(name="Cond", rows=[["k"], [3]])
+    s2 = sheet(name="G1", rows=[["v"], ["=Cond!A2*2"]], formulas=True)
+    ws = read(build_xlsx([SheetSpec.model_validate(s1), SheetSpec.model_validate(s2)]))["G1"]
+    assert ws["A2"].data_type == "f"
+
+
+@pytest.mark.parametrize(
+    "f",
+    [
+        "=WEBSERVICE(\"http://x\")",
+        "=HYPERLINK(\"http://x\",\"a\")",
+        "='C:\\[x.xlsx]S'!A1",
+        "=[1]Sheet!A1",
+        "=cmd|' /c calc'!A0",
+        "=IMPORTDATA(\"x\")",
+        "=CALL(\"a\")",
+        "=_xll.Run(1)",
+        "=_xlfn.WEBSERVICE(\"x\")",
+        "=WEBSERVICE (\"x\")",
+        "=" + "A" * 2000,
+    ],
+)
+def test_dangerous_formulas_refused(f):
+    from graph_docs_mcp.errors import DocsError
+
+    with pytest.raises(DocsError) as e:
+        build_xlsx([SheetSpec.model_validate(sheet(rows=[["A"], [f]], formulas=True))])
+    assert e.value.kind == "fields_mismatch"
+    assert "http" not in str(e.value) and "calc" not in str(e.value)
+
+
+def test_styles_ranges_and_font():
+    s = sheet(
+        rows=[["Name", "Amount"], ["Alex", 10], ["Bo", 0]],
+        font="Arial",
+        font_size=10,
+        styles=[
+            {"range": "A3:B3", "font_color": "808080", "italic": True},
+            {"range": "B2:B3", "number_format": '#,##0 "€";-#,##0 "€";-', "fill": "FFF2CC"},
+            {"range": "A1", "bold": True, "wrap": True},
+        ],
+        autofilter="A1:B3",
+    )
+    ws = read(build_xlsx([SheetSpec.model_validate(s)]))["Summary"]
+    assert ws["A2"].font.name == "Arial" and ws["A2"].font.sz == 10
+    assert ws["A3"].font.color.rgb.endswith("808080") and ws["A3"].font.italic
+    assert ws["B2"].number_format.startswith("#,##0") and ws["B2"].fill.fgColor.rgb.endswith("FFF2CC")
+    assert ws["A1"].font.bold and ws["A1"].alignment.wrap_text
+    assert ws.auto_filter.ref == "A1:B3"
+
+
+def test_conditional_formatting():
+    s = sheet(
+        rows=[["Debt"], [5], [0]],
+        conditional=[{"range": "A2:A3", "formula": "A2>0", "fill": "F8CBAD", "font_color": "9C0006"}],
+    )
+    ws = read(build_xlsx([SheetSpec.model_validate(s)]))["Summary"]
+    rules = list(ws.conditional_formatting)
+    assert len(rules) == 1 and rules[0].rules[0].formula == ["A2>0"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"styles": [{"range": "A1:B", "bold": True}]},
+        {"styles": [{"range": "A1", "fill": "red"}]},
+        {"autofilter": "A1;B2"},
+        {"font": "Arial<script>"},
+        {"conditional": [{"range": "A1", "formula": "WEBSERVICE(\"x\")", "fill": "FF0000"}]},
+        {"styles": [{"range": "A1", "bold": True, "extra": 1}]},
+    ],
+)
+async def test_invalid_formatting_refused(bad, tools):
+    out = j(await tools.docs_write_xlsx("Out/x.xlsx", [sheet(**bad)]))
+    assert out["error"] == "fields_mismatch"
+
+
+
+async def test_huge_styled_range_is_too_large(tools):
+    out = j(await tools.docs_write_xlsx("Out/x.xlsx", [sheet(styles=[{"range": "A1:XFD1048576", "bold": True}])]))
+    assert out["error"] == "too_large"
+
+
+async def test_formula_error_does_not_echo(tools):
+    out = j(await tools.docs_write_xlsx("Out/f.xlsx", [sheet(rows=[["A"], ["=WEBSERVICE(\"ZZ-secret\")"]], formulas=True)]))
+    assert out["error"] == "fields_mismatch" and "ZZ-secret" not in json.dumps(out)
+
+
+async def test_reversed_range_cannot_bypass_style_cap(tools):
+    styles = [{"range": "XFD1048576:A1", "bold": True}] + [{"range": "B5:A1", "bold": True}]
+    out = j(await tools.docs_write_xlsx("Out/r.xlsx", [sheet(styles=styles)]))
+    assert out["error"] == "too_large"
+
+
+async def test_range_outside_sheet_refused(tools):
+    out = j(await tools.docs_write_xlsx("Out/r.xlsx", [sheet(styles=[{"range": "A1:A9999999", "bold": True}])]))
+    assert out["error"] == "fields_mismatch"
+
+
+def test_reversed_small_range_is_normalised():
+    ws = read(build_xlsx([SheetSpec.model_validate(sheet(styles=[{"range": "B2:A1", "italic": True}]))]))["Summary"]
+    assert ws["A1"].font.italic and ws["B2"].font.italic
+
+
+@pytest.mark.parametrize(
+    "f",
+    ["=LAMBDA(x,x)(1)", "=LET(a,1,a)", "=MyName(1)", "=_xlws.FILTER(A1:A2,A1:A2)", "={1,2}", "=SUM(A1:A2)+FOO(1)"],
+)
+def test_non_allowlisted_functions_refused(f):
+    from graph_docs_mcp.errors import DocsError
+
+    with pytest.raises(DocsError):
+        build_xlsx([SheetSpec.model_validate(sheet(rows=[["A"], [f]], formulas=True))])
+
+
+@pytest.mark.parametrize(
+    "f",
+    [
+        '=IF(F2="","нет договора",IF(G2<>"действует",G2,"ok"))',
+        "=MAX(0,O2-I2)*'Оплаты (€)'!B2",
+        "=_xlfn.XLOOKUP(A2,B:B,C:C)",
+        '=IF(N(L2)>=Условия!C2,"оплачен","нет оплаты")',
+    ],
+)
+def test_allowlisted_formulas_accepted(f):
+    s1 = sheet(name="Условия", rows=[["k"], [1]])
+    s2 = sheet(name="Оплаты (€)", rows=[["k"], [1]])
+    s3 = sheet(name="G", rows=[["v"], [f]], formulas=True)
+    build_xlsx([SheetSpec.model_validate(x) for x in (s1, s2, s3)])
+
+
+@pytest.mark.parametrize(
+    "f",
+    [
+        "='C:\\x\\Sheet'!A1",
+        "='\\\\srv\\share'!A1",
+        "='Other'!A1",
+        "=Other!A1",
+        "='http://x/a'!A1",
+        "=SUM('Missing sheet'!A1:A3)",
+    ],
+)
+def test_sheet_qualifier_must_be_in_workbook(f):
+    from graph_docs_mcp.errors import DocsError
+
+    with pytest.raises(DocsError):
+        build_xlsx([SheetSpec.model_validate(sheet(name="G", rows=[["v"], [f]], formulas=True))])
+
+
+def test_string_literal_with_quote_and_bang_is_fine():
+    s = sheet(name="G", rows=[["v"], ['=IF(A1="it\'s!","a","b")']], formulas=True)
+    build_xlsx([SheetSpec.model_validate(s)])
+
+
+@pytest.mark.parametrize(
+    "f",
+    [
+        "='x\"'!A1&WEBSERVICE(\"u\")&'\"y'!A1",
+        "=SUM",
+        "=MyName",
+        "=SUM(MyRange)",
+        "=A1:B2 WEBSERVICE(1)",
+    ],
+)
+def test_tokenizer_level_bypasses_refused(f):
+    from graph_docs_mcp.errors import DocsError
+
+    with pytest.raises(DocsError):
+        build_xlsx([SheetSpec.model_validate(sheet(name='x"', rows=[["v"], [f]], formulas=True))])
+
+
+def test_quoted_sheet_with_double_quote_ok():
+    s1 = sheet(name='Q"t', rows=[["k"], [1]])
+    s2 = sheet(name="G", rows=[["v"], ["='Q\"t'!A2*2"]], formulas=True)
+    build_xlsx([SheetSpec.model_validate(s1), SheetSpec.model_validate(s2)])

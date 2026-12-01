@@ -55,10 +55,15 @@ _DESCRIPTIONS = {
         _WRITE,
     ),
     "docs_write_xlsx": (
-        "Publish a table as an .xlsx file (values only; text starting with = + - @ stays text, never a formula). "
+        "Publish a workbook as an .xlsx file. "
         "sheets: up to 20, each {name (<=31 chars, none of []:*?/\\), rows (<=20000 rows x 200 columns, "
         "<=200000 cells in total; values are text, numbers, booleans or null; pass dates as text), header (bold first row), "
-        "column_widths, number_formats (0-based column index -> Excel format), freeze (e.g. 'A2')}. "
+        "column_widths, number_formats (0-based column index -> Excel format), freeze (e.g. 'A2'), "
+        "formulas (default false: text starting with = + - @ stays text; true: strings starting with = are formulas, "
+        "same-workbook references only, no external links or WEBSERVICE/HYPERLINK/INDIRECT-type functions), "
+        "font (e.g. 'Arial'), font_size, styles [{range 'A2:C9', bold, italic, font_color 'RRGGBB', fill 'RRGGBB', "
+        "number_format, wrap}], conditional [{range, formula without '=' (e.g. 'P2>0'), fill, font_color}], "
+        "autofilter (e.g. 'A1:R40')}. Write the whole workbook in one call. "
         "New path creates; an existing file needs if_match = its etag (already_exists returns it). "
         "A protected name also needs confirm_template_change=true.",
         _WRITE,
