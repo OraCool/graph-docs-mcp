@@ -424,3 +424,13 @@ def test_row_height_is_capped_at_excel_maximum():
     wb = read(build_xlsx([sheet(header=False, rows=[["x " * 10000]], column_widths=[2],
                                 styles=[{"range": "A1", "wrap": True}])]))
     assert wb["Summary"].row_dimensions[1].height <= 409
+
+
+def test_row_fitting_only_visits_existing_cells():
+    # Two one-cell styles at opposite corners must not make the writer walk the whole sheet.
+    styles = [{"range": "A1", "wrap": True}, {"range": "XFD1048576", "bold": True}]
+    wb = read(build_xlsx([sheet(header=False, rows=[["word " * 40]], column_widths=[10], styles=styles)]))
+    ws = wb["Summary"]
+    assert ws.row_dimensions[1].height > 15
+    assert ws["A1"].alignment.vertical == "top"
+    assert len(ws._cells) <= 3

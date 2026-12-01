@@ -319,7 +319,12 @@ def _fit_wrapped_rows(ws: Any, spec: SheetSpec) -> None:
     """Excel keeps the default row height for generated files, so wrapped text shows only one line.
     Size each row to its longest wrapped text cell and align that row's cells to the top."""
     base = spec.font_size or 11.0
-    for row in ws.iter_rows():
+    # Only cells that exist (values and styled ranges, both capped); iter_rows() would create every
+    # cell of the bounding box, which two far-apart one-cell styles make enormous.
+    by_row: dict[int, list[Any]] = {}
+    for (r, _c), cell in sorted(ws._cells.items()):
+        by_row.setdefault(r, []).append(cell)
+    for row in by_row.values():
         lines, size = 1, base
         for cell in row:
             v = cell.value
