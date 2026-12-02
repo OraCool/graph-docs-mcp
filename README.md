@@ -53,7 +53,7 @@ Environment variables:
 | Tool | What it does |
 | --- | --- |
 | `docs_list` | List files and folders (optionally recursive) with etags; at most 500 items, `truncated` is set when the cap is reached |
-| `docs_read_text` | Text of a `.docx` or `.pdf`; for `.docx` also the `{{KEY}}` placeholders and etag |
+| `docs_read_text` | Text of a `.docx`, `.pdf` or UTF-8 text file (`.txt`, `.md`, `.html`, `.htm`, returned as is); for `.docx` also the `{{KEY}}` placeholders; always the etag |
 | `docs_fill_template` | Fill `{{KEY}}` placeholders (keys must match exactly, at most 200 fields), write `target.docx` and optionally `target.pdf` |
 | `docs_convert_to_pdf` | Convert a `.docx` to a checked PDF next to it; replacing an existing PDF needs its etag |
 | `docs_replace_text` | Literal find/replace in a `.docx`; up to 50 items, each with `expected_count`, otherwise nothing is written |

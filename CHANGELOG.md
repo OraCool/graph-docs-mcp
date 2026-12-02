@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.0
+
+- `docs_read_text` also reads UTF-8 text files: `.txt`, `.md`, `.html`, `.htm` (BOM removed, content returned as is,
+  cut at `MAX_TEXT_CHARS`). Other encodings are refused (`template_unsupported`), never guessed.
+
 ## 0.1.0 (unreleased)
 
 - MCP server (streamable HTTP, stateless) for documents in one SharePoint/OneDrive library via Microsoft Graph.

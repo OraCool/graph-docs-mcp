@@ -279,8 +279,36 @@ async def test_read_text_docx_and_pdf(tools, drive):
     p = j(await tools.docs_read_text("Out/R.pdf"))
     assert "Party: Alex Example" in p["text"] and "placeholders" not in p
 
-    drive.put("Out/n.txt", b"plain")
-    assert j(await tools.docs_read_text("Out/n.txt"))["error"] == "invalid_path"
+    drive.put("Out/n.exe", b"MZ")
+    assert j(await tools.docs_read_text("Out/n.exe"))["error"] == "invalid_path"
+
+
+async def test_read_text_plain_files(tools, drive):
+    drive.put("Out/n.txt", "строка 1\r\nстрока 2".encode())
+    r = j(await tools.docs_read_text("Out/n.txt"))
+    assert r["text"] == "строка 1\r\nстрока 2" and r["etag"] == drive.entries["Out/n.txt"].etag
+    assert "placeholders" not in r and r["truncated"] is False
+
+    drive.put("Out/t.md", b"\xef\xbb\xbf# T\n<a href=\"https://x.example\">pay</a>")
+    assert j(await tools.docs_read_text("Out/t.md"))["text"] == '# T\n<a href="https://x.example">pay</a>'
+
+    drive.put("Out/s.HTML", b"<p>Hi</p>")
+    assert j(await tools.docs_read_text("Out/s.HTML"))["text"] == "<p>Hi</p>"
+    drive.put("Out/s.htm", b"<p>Hi</p>")
+    assert j(await tools.docs_read_text("Out/s.htm"))["text"] == "<p>Hi</p>"
+
+
+async def test_read_text_rejects_non_utf8(tools, drive):
+    drive.put("Out/bad.txt", b"\xff\xfe\x00b")
+    r = j(await tools.docs_read_text("Out/bad.txt"))
+    assert r["error"] == "template_unsupported" and "UTF-8" in r["message"]
+
+
+async def test_read_text_plain_truncates(drive):
+    drive.put("Out/long.md", b"y" * 500)
+    t = DocsTools(DocsSettings(docs_drive_id="d", max_text_chars=100), drive)
+    r = j(await t.docs_read_text("Out/long.md"))
+    assert r["truncated"] is True and r["chars"] == 100
 
 
 async def test_read_text_truncates(drive, docx_with):

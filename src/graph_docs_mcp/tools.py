@@ -87,6 +87,17 @@ def item_dict(it: Item | None) -> dict[str, Any] | None:
     }
 
 
+PLAIN_TEXT_EXTS = (".txt", ".md", ".html", ".htm")
+
+
+def _decode_utf8(data: bytes) -> str:
+    """UTF-8 text with an optional BOM removed; anything else is refused (no guessing of encodings)."""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise DocsError("template_unsupported", "the file is not valid UTF-8 text") from None
+
+
 def _ext(rel: str) -> str:
     name = rel.rsplit("/", 1)[-1]
     return "." + name.rsplit(".", 1)[-1].casefold() if "." in name else ""
@@ -179,19 +190,21 @@ class DocsTools:
 
     @_tool
     async def docs_read_text(self, path: Path) -> str:
-        """Text of a .docx (with its {{placeholders}}) or a .pdf, plus the etag."""
+        """Text of a .docx (with its {{placeholders}}), a .pdf or a UTF-8 text file, plus the etag."""
         rel = normalize_rel_path(path)
         ext = _ext(rel)
-        if ext not in (".docx", ".pdf"):
-            raise DocsError("invalid_path", "only .docx and .pdf files can be read")
+        if ext not in (".docx", ".pdf", *PLAIN_TEXT_EXTS):
+            raise DocsError("invalid_path", "only .docx, .pdf, .txt, .md, .html and .htm files can be read")
         cap = self._s.max_text_chars
         data, item = await self._c.download(rel, self._s.max_file_bytes)
         out: dict[str, Any] = {}
         if ext == ".docx":
             text = await asyncio.to_thread(docx_engine.extract_text, data)
             out["placeholders"] = await asyncio.to_thread(docx_engine.placeholders, data)
-        else:
+        elif ext == ".pdf":
             text = await asyncio.to_thread(pdf_check.pdf_text, data, cap + 1, self._s.max_file_bytes)
+        else:
+            text = _decode_utf8(data)
         truncated = len(text) > cap
         text = text[:cap]
         return _dumps({"text": text, "chars": len(text), "truncated": truncated, "etag": item.etag, **out})

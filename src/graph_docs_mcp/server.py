@@ -33,7 +33,8 @@ _DESCRIPTIONS = {
         _READ,
     ),
     "docs_read_text": (
-        "Read the text of a .docx or .pdf. For .docx also returns the {{KEY}} placeholders. "
+        "Read the text of a .docx, .pdf or UTF-8 text file (.txt, .md, .html, .htm; returned as is, markup "
+        "included). For .docx also returns the {{KEY}} placeholders. "
         "Returns the etag to pass to later changes.",
         _READ,
     ),
