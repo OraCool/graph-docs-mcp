@@ -8,7 +8,7 @@ from mcp_types import ToolAnnotations
 
 from .config import DocsSettings
 from .graph import DriveClient
-from .tools import DocsTools, Drive
+from .tools import DRAFT_TTL_SECONDS, DocsTools, Drive
 
 log = logging.getLogger(__name__)
 
@@ -63,10 +63,34 @@ _DESCRIPTIONS = {
         "same-workbook references only, no external links or WEBSERVICE/HYPERLINK/INDIRECT-type functions), "
         "font (e.g. 'Arial'), font_size, styles [{range 'A2:C9', bold, italic, font_color 'RRGGBB', fill 'RRGGBB', "
         "number_format, wrap}], conditional [{range, formula without '=' (e.g. 'P2>0'), fill, font_color}], "
-        "autofilter (e.g. 'A1:R40')}. Rows with wrapped text get their height set automatically (top-aligned). "
-        "Write the whole workbook in one call. "
+        "autofilter (e.g. 'A1:R40'), column_formulas {column letter: formula with {r} for the row number, "
+        "e.g. {'D': '=B{r}*C{r}'}: written into every non-empty row after the header unless that cell has a value}}. "
+        "Rows with wrapped text get their height set automatically (top-aligned). "
+        "Writes the whole workbook in one call; for a large workbook use docs_xlsx_begin / docs_xlsx_append / "
+        "docs_xlsx_commit instead. "
         "New path creates; an existing file needs if_match = its etag (already_exists returns it). "
         "A protected name also needs confirm_template_change=true.",
+        _WRITE,
+    ),
+    "docs_xlsx_begin": (
+        "Start an .xlsx draft for a large workbook, written in small calls: docs_xlsx_begin, then "
+        "docs_xlsx_append (repeat), then docs_xlsx_commit. Same path rules as docs_write_xlsx: a new path creates; "
+        "an existing file needs if_match = its etag (already_exists returns it); protected names need "
+        "confirm_template_change=true. Returns draft_id. Nothing is written to the library until commit. "
+        f"Drafts expire after {DRAFT_TTL_SECONDS // 60} idle minutes; not_found means start again.",
+        _WRITE,
+    ),
+    "docs_xlsx_append": (
+        "Add to a draft. sheets: same shape as in docs_write_xlsx. A sheet name new to the draft adds that sheet "
+        "with all its options (header, widths, styles, column_formulas, ...); a name already in the draft appends "
+        "rows only (send just name and rows). Send about 100-200 rows per call. Formulas may refer to sheets "
+        "added later; references are checked at commit. A refused chunk changes nothing.",
+        _WRITE,
+    ),
+    "docs_xlsx_commit": (
+        "Write the draft to its path (create, or replace with the if_match given at begin). Pass if_match here "
+        "to override it, e.g. after changed_since_read. On success the draft is removed; on error it is kept, "
+        "so commit can be retried.",
         _WRITE,
     ),
     "docs_copy": (

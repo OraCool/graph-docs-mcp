@@ -13,7 +13,7 @@ from openpyxl import Workbook
 from openpyxl.formatting.rule import FormulaRule
 from openpyxl.formula.tokenizer import Token, Tokenizer
 from openpyxl.styles import Alignment, Font, PatternFill
-from openpyxl.utils.cell import range_boundaries
+from openpyxl.utils.cell import column_index_from_string, range_boundaries
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from .errors import DocsError
@@ -38,6 +38,8 @@ MAX_FORMULA = 1_000
 MAX_STYLES = 500
 MAX_CONDITIONAL = 50
 MAX_STYLED_CELLS = 200_000
+COLUMN_PATTERN = r"^[A-Z]{1,3}$"
+ROW_PLACEHOLDER = "{r}"
 RANGE_PATTERN = r"^[A-Z]{1,3}[1-9][0-9]{0,6}(:[A-Z]{1,3}[1-9][0-9]{0,6})?$"
 COLOR_PATTERN = r"^[0-9A-Fa-f]{6}$"
 FONT_PATTERN = r"^[A-Za-z][A-Za-z0-9 ]{0,39}$"
@@ -59,17 +61,20 @@ _CELL_REF = re.compile(
 )
 
 
-def _sheet_ok(qualifier: str, sheet_names: frozenset[str]) -> bool:
+def _sheet_ok(qualifier: str, sheet_names: frozenset[str] | None) -> bool:
     if qualifier.startswith("'"):
         if len(qualifier) < 2 or not qualifier.endswith("'"):
             return False
         qualifier = qualifier[1:-1].replace("''", "'")
+    if sheet_names is None:  # sheets still being added (draft): only the shape is checked here
+        return bool(qualifier) and not any(c in _BAD_NAME_CHARS or ord(c) < 32 for c in qualifier)
     return qualifier.casefold() in sheet_names
 
 
-def _formula_ok(f: str, sheet_names: frozenset[str] = frozenset()) -> bool:
+def _formula_ok(f: str, sheet_names: frozenset[str] | None = frozenset()) -> bool:
     """A formula body (without "="), parsed with Excel's tokenizer rules: allowlisted functions only,
-    references only to cells of sheets in this workbook, no defined names, arrays or external links."""
+    references only to cells of sheets in this workbook, no defined names, arrays or external links.
+    sheet_names=None accepts any well-formed sheet qualifier (checked again when the workbook is complete)."""
     if len(f) > MAX_FORMULA or any(ord(c) < 32 for c in f):
         return False
     if any(ch in f for ch in "[]|{}\\") or "://" in f:
@@ -162,6 +167,13 @@ class SheetSpec(BaseModel):
     styles: Annotated[list[RangeStyle], Field(max_length=MAX_STYLES)] | None = None
     conditional: Annotated[list[ConditionalRule], Field(max_length=MAX_CONDITIONAL)] | None = None
     autofilter: Annotated[str, Field(pattern=RANGE_PATTERN)] | None = None
+    column_formulas: (
+        Annotated[
+            dict[Annotated[str, Field(pattern=COLUMN_PATTERN)], Annotated[str, Field(min_length=2, max_length=MAX_FORMULA)]],
+            Field(max_length=MAX_COLS),
+        ]
+        | None
+    ) = None
 
     _af = field_validator("autofilter")(_range_valid)
 
@@ -174,6 +186,7 @@ class SheetSpec(BaseModel):
         if self.name.casefold() in RESERVED_NAMES:
             raise ValueError("sheet name is reserved")
         width = max((len(r) for r in self.rows), default=0)
+        width = max([width] + [column_index_from_string(k) for k in self.column_formulas or {} if len(k) <= 3])
         for r in self.rows:
             for v in r:
                 if isinstance(v, str) and len(v) > MAX_CELL_CHARS:
@@ -188,11 +201,28 @@ class SheetSpec(BaseModel):
                 raise ValueError("number_formats column index is outside the rows")
         if self.column_widths is not None and len(self.column_widths) > MAX_COLS:
             raise ValueError("too many column widths")
+        for col, f in (self.column_formulas or {}).items():
+            if column_index_from_string(col) > MAX_COLS:
+                raise ValueError("column_formulas column is outside the allowed columns")
+            if not f.startswith("=") or "{" in f.replace(ROW_PLACEHOLDER, ""):
+                raise ValueError("column formula must start with = and use only the {r} placeholder")
         return self
+
+    def formula_rows(self) -> list[int]:
+        """1-based rows that get the column formulas: data rows (after the header) that are not empty."""
+        first = 2 if self.header else 1
+        return [i for i, r in enumerate(self.rows, 1) if i >= first and any(v is not None for v in r)]
 
 
 def parse_sheets(raw: Any) -> list[SheetSpec]:
     """Accept SheetSpec objects or plain dicts; errors name the problem, never echo values."""
+    out = validate_sheet_list(raw)
+    _check_workbook(out)
+    return out
+
+
+def validate_sheet_list(raw: Any) -> list[SheetSpec]:
+    """Per-sheet validation only (no workbook-wide limits)."""
     if not isinstance(raw, list) or not raw:
         raise DocsError("fields_mismatch", "sheets must be a non-empty list")
     if len(raw) > MAX_SHEETS:
@@ -208,23 +238,33 @@ def parse_sheets(raw: Any) -> list[SheetSpec]:
             where = ".".join(str(p) for p in e.errors()[0]["loc"]) if e.errors() else ""
             kind = e.errors()[0]["type"] if e.errors() else "invalid"
             raise DocsError("fields_mismatch", f"sheet {i} is invalid ({kind} at {where})") from None
-    _check_workbook(out)
     return out
 
 
-def _check_workbook(sheets: list[SheetSpec]) -> None:
+def check_partial_workbook(sheets: list[SheetSpec]) -> None:
+    """The workbook-wide checks for a draft that may still grow: sheet references are checked at commit."""
+    _check_workbook(sheets, complete=False)
+
+
+def _check_workbook(sheets: list[SheetSpec], complete: bool = True) -> None:
     if not sheets or len(sheets) > MAX_SHEETS:
         raise DocsError("fields_mismatch", f"between 1 and {MAX_SHEETS} sheets are required")
     names = [s.name.casefold() for s in sheets]
     if len(set(names)) != len(names):
         raise DocsError("fields_mismatch", "sheet names must be unique (case-insensitive)")
-    if sum(len(r) for s in sheets for r in s.rows) > MAX_CELLS:
+    if any(len(s.rows) > MAX_ROWS for s in sheets):
+        raise DocsError("too_large", f"at most {MAX_ROWS} rows per sheet")
+    generated = sum(len(s.column_formulas or {}) * len(s.formula_rows()) for s in sheets)
+    if sum(len(r) for s in sheets for r in s.rows) + generated > MAX_CELLS:
         raise DocsError("too_large", f"at most {MAX_CELLS} cells in total")
     if sum(len(v) for s in sheets for r in s.rows for v in r if isinstance(v, str)) > MAX_TOTAL_CHARS:
         raise DocsError("too_large", f"at most {MAX_TOTAL_CHARS} characters of text in total")
     styled = 0
-    known = frozenset(names)
+    known: frozenset[str] | None = frozenset(names) if complete else None
     for i, s in enumerate(sheets, 1):
+        for f in (s.column_formulas or {}).values():
+            if not _formula_ok(f[1:].replace(ROW_PLACEHOLDER, "1"), known):
+                raise DocsError("fields_mismatch", f"sheet {i}: a column formula is not allowed")
         for st in s.styles or []:
             styled += _range_cells(st.range)
         for cr in s.conditional or []:
@@ -266,6 +306,7 @@ def build_xlsx(sheets: list[SheetSpec]) -> bytes:
                         cell.font = bold
                     elif spec.number_formats and (c - 1) in spec.number_formats:
                         cell.number_format = spec.number_formats[c - 1]
+            _write_column_formulas(ws, spec)
             for c, w in enumerate(spec.column_widths or [], 1):
                 ws.column_dimensions[ws.cell(row=1, column=c).column_letter].width = w
             if spec.freeze:
@@ -291,6 +332,24 @@ def build_xlsx(sheets: list[SheetSpec]) -> bytes:
     except Exception as e:  # e.g. illegal control characters in a string
         raise DocsError("fields_mismatch", f"the table cannot be written ({type(e).__name__})") from None
     return buf.getvalue()
+
+
+def _write_column_formulas(ws: Any, spec: SheetSpec) -> None:
+    if not spec.column_formulas:
+        return
+    cols = [(column_index_from_string(k), f) for k, f in spec.column_formulas.items()]
+    for r in spec.formula_rows():
+        row = spec.rows[r - 1]
+        for c, f in cols:
+            if c <= len(row) and row[c - 1] is not None:
+                continue  # an explicit value (even "") wins
+            cell = ws.cell(row=r, column=c)
+            cell.value = f.replace(ROW_PLACEHOLDER, str(r))
+            cell.data_type = "f"
+            if spec.font or spec.font_size:
+                cell.font = Font(name=spec.font, size=spec.font_size)
+            elif spec.number_formats and (c - 1) in spec.number_formats:
+                cell.number_format = spec.number_formats[c - 1]
 
 
 MAX_ROW_HEIGHT = 409.0  # Excel's limit, points

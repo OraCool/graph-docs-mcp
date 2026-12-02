@@ -57,7 +57,8 @@ Environment variables:
 | `docs_fill_template` | Fill `{{KEY}}` placeholders (keys must match exactly, at most 200 fields), write `target.docx` and optionally `target.pdf` |
 | `docs_convert_to_pdf` | Convert a `.docx` to a checked PDF next to it; replacing an existing PDF needs its etag |
 | `docs_replace_text` | Literal find/replace in a `.docx`; up to 50 items, each with `expected_count`, otherwise nothing is written |
-| `docs_write_xlsx` | Write a workbook as `.xlsx`: up to 20 sheets, 20000 rows x 200 columns, 200000 cells in total; optional fonts, range styles (bold, colours, fills, number formats, wrap), conditional formatting, autofilter, freeze panes; rows with wrapped text are sized to fit. Text starting with `= + - @` stays text unless the sheet sets `formulas: true`; formulas may only reference the same workbook (no external links, DDE, add-in or network/`INDIRECT`-type functions) |
+| `docs_write_xlsx` | Write a workbook as `.xlsx`: up to 20 sheets, 20000 rows x 200 columns, 200000 cells in total; optional fonts, range styles (bold, colours, fills, number formats, wrap), conditional formatting, autofilter, freeze panes; rows with wrapped text are sized to fit; `column_formulas` fill a formula template (`{r}` = row number) down a column. Text starting with `= + - @` stays text unless the sheet sets `formulas: true`; formulas may only reference the same workbook (no external links, DDE, add-in or network/`INDIRECT`-type functions) |
+| `docs_xlsx_begin` / `docs_xlsx_append` / `docs_xlsx_commit` | The same workbook written in small calls: begin a draft, append sheets and rows in chunks, then commit (create, or replace with `If-Match`). Drafts live in the server process (one replica), expire after 30 idle minutes, at most 4 at a time; nothing reaches the library before commit |
 | `docs_copy` | Copy a file or folder to a new path (create-only; a name clash returns an error) |
 | `docs_move` | Move or rename a file or folder, with `if_match` |
 | `docs_create_folder` | Create a folder |
@@ -82,7 +83,8 @@ Non-ASCII names, spaces and characters such as `#`, `%`, `&`, `+` are supported 
 
 - Files up to `MAX_FILE_BYTES` (default 20 MB); `.docx` archives are limited to 2000 entries, 200 MB uncompressed
   in total and 50 MB per XML part.
-- Behind an HTTP gateway with a 1 MB request cap, `docs_write_xlsx` tables are limited to roughly a few thousand rows.
+- Behind an HTTP gateway with a 1 MB request cap, a single `docs_write_xlsx` call is limited to roughly a few thousand rows; use the draft tools for more.
+- Drafts are kept in memory: run one replica, and a restart loses open drafts (the caller starts again).
 - `docs_read_text` truncates at `MAX_TEXT_CHARS`.
 - Logs contain only warnings and errors with tool name, outcome and error kind; never paths, names, values or contents.
 

@@ -329,15 +329,15 @@ def test_non_allowlisted_functions_refused(f):
 @pytest.mark.parametrize(
     "f",
     [
-        '=IF(F2="","нет договора",IF(G2<>"действует",G2,"ok"))',
-        "=MAX(0,O2-I2)*'Оплаты (€)'!B2",
+        '=IF(F2="","no record",IF(G2<>"active",G2,"ok"))',
+        "=MAX(0,O2-I2)*'Payments (€)'!B2",
         "=_xlfn.XLOOKUP(A2,B:B,C:C)",
         '=IF(N(L2)>=Условия!C2,"оплачен","нет оплаты")',
     ],
 )
 def test_allowlisted_formulas_accepted(f):
     s1 = sheet(name="Условия", rows=[["k"], [1]])
-    s2 = sheet(name="Оплаты (€)", rows=[["k"], [1]])
+    s2 = sheet(name="Payments (€)", rows=[["k"], [1]])
     s3 = sheet(name="G", rows=[["v"], [f]], formulas=True)
     build_xlsx([SheetSpec.model_validate(x) for x in (s1, s2, s3)])
 
