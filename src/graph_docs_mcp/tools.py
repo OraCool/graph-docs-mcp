@@ -71,6 +71,7 @@ class _Draft:
     if_match: str | None
     confirm_template_change: bool
     touched: float
+    committing: bool = False
     sheets: list[xlsx_writer.SheetSpec] = field(default_factory=list)
 
 
@@ -352,6 +353,8 @@ class DocsTools:
     async def docs_xlsx_append(self, draft_id: DraftId, sheets: Sheets) -> str:
         """Add sheets to a draft, or rows to a sheet already in it."""
         draft = self._draft(draft_id)
+        if draft.committing:
+            raise DocsError("locked", "a commit of this draft is in progress; nothing was added")
         chunk = xlsx_writer.validate_sheet_list(sheets)
         merged = list(draft.sheets)
         index = {s.name.casefold(): i for i, s in enumerate(merged)}
@@ -383,10 +386,17 @@ class DocsTools:
         draft = self._draft(draft_id)
         if not draft.sheets:
             raise DocsError("fields_mismatch", "the draft has no sheets; add them with docs_xlsx_append")
+        if draft.committing:
+            raise DocsError("locked", "a commit of this draft is already in progress")
         etag = draft.if_match if if_match is None else if_match
         self._xlsx_target(draft.rel, etag, draft.confirm_template_change)
         specs = xlsx_writer.parse_sheets(list(draft.sheets))
-        out = await self._publish_xlsx(draft.rel, specs, etag)
+        draft.committing = True  # appends are refused until this commit ends; no await before this line
+        try:
+            out = await self._publish_xlsx(draft.rel, specs, etag)
+        finally:
+            draft.committing = False
+            draft.touched = time.monotonic()
         self._drafts.pop(draft_id, None)
         return out
 

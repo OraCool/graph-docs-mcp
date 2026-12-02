@@ -105,6 +105,30 @@ def _formula_ok(f: str, sheet_names: frozenset[str] | None = frozenset()) -> boo
     return True
 
 
+_BEFORE_ROW = re.compile(r"(?:^|[^A-Za-z0-9_.$])\$?[A-Za-z]{1,3}$")
+_AFTER_ROW_BAD = re.compile(r"^[A-Za-z0-9_.({!'$]")
+
+
+def _row_placeholder_ok(f: str) -> bool:
+    """{r} may only stand for a row number right after a column letter (A{r}, $B{r}, Data!C{r}); never in a
+    sheet name, a function name or next to another {r}. Inside a "text literal" it is just text."""
+    in_text = in_sheet = False
+    i = 0
+    while i < len(f):
+        ch = f[i]
+        if ch == '"' and not in_sheet:
+            in_text = not in_text
+        elif ch == "'" and not in_text:
+            in_sheet = not in_sheet
+        elif f.startswith(ROW_PLACEHOLDER, i) and not in_text:
+            if in_sheet or not _BEFORE_ROW.search(f[:i]) or _AFTER_ROW_BAD.match(f[i + len(ROW_PLACEHOLDER) :]):
+                return False
+            i += len(ROW_PLACEHOLDER)
+            continue
+        i += 1
+    return True
+
+
 def _bounds(ref: str) -> tuple[int, int, int, int]:
     """Normalised (min_col, min_row, max_col, max_row) within Excel's limits, else ValueError."""
     c1, r1, c2, r2 = range_boundaries(ref)
@@ -204,8 +228,8 @@ class SheetSpec(BaseModel):
         for col, f in (self.column_formulas or {}).items():
             if column_index_from_string(col) > MAX_COLS:
                 raise ValueError("column_formulas column is outside the allowed columns")
-            if not f.startswith("=") or "{" in f.replace(ROW_PLACEHOLDER, ""):
-                raise ValueError("column formula must start with = and use only the {r} placeholder")
+            if not f.startswith("=") or "{" in f.replace(ROW_PLACEHOLDER, "") or not _row_placeholder_ok(f):
+                raise ValueError("column formula must start with = and use {r} only as a row number (A{r})")
         return self
 
     def formula_rows(self) -> list[int]:
@@ -257,14 +281,22 @@ def _check_workbook(sheets: list[SheetSpec], complete: bool = True) -> None:
     generated = sum(len(s.column_formulas or {}) * len(s.formula_rows()) for s in sheets)
     if sum(len(r) for s in sheets for r in s.rows) + generated > MAX_CELLS:
         raise DocsError("too_large", f"at most {MAX_CELLS} cells in total")
-    if sum(len(v) for s in sheets for r in s.rows for v in r if isinstance(v, str)) > MAX_TOTAL_CHARS:
+    generated_chars = sum(
+        len(f.replace(ROW_PLACEHOLDER, str(rows[-1]))) * len(rows)
+        for s in sheets
+        if (rows := s.formula_rows())
+        for f in (s.column_formulas or {}).values()
+    )
+    if sum(len(v) for s in sheets for r in s.rows for v in r if isinstance(v, str)) + generated_chars > MAX_TOTAL_CHARS:
         raise DocsError("too_large", f"at most {MAX_TOTAL_CHARS} characters of text in total")
     styled = 0
     known: frozenset[str] | None = frozenset(names) if complete else None
     for i, s in enumerate(sheets, 1):
+        rows = s.formula_rows() or [1]
         for f in (s.column_formulas or {}).values():
-            if not _formula_ok(f[1:].replace(ROW_PLACEHOLDER, "1"), known):
-                raise DocsError("fields_mismatch", f"sheet {i}: a column formula is not allowed")
+            for r in {rows[0], rows[-1]}:
+                if not _formula_ok(f[1:].replace(ROW_PLACEHOLDER, str(r)), known):
+                    raise DocsError("fields_mismatch", f"sheet {i}: a column formula is not allowed")
         for st in s.styles or []:
             styled += _range_cells(st.range)
         for cr in s.conditional or []:

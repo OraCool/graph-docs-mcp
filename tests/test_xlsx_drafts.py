@@ -243,3 +243,91 @@ async def test_draft_tools_through_the_server(drive):
     assert r["created"] is True
     ws = read(drive.data(OUT))["S"]
     assert ws.max_row == 151 and ws["C151"].value == "=A151+B151"
+
+
+# ---- review fixes ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "f",
+    [
+        "=Sheet{r}!A1",  # {r} inside a sheet name
+        "='x{r}'!A1",
+        "='Data A{r}'!B1",
+        "=A{r}{r}{r}",
+        "={r}+1",  # not after a column letter
+        "=SUM{r}(A1)",
+        "=ABCD{r}",
+    ],
+)
+def test_row_placeholder_only_as_a_row_number(f):
+    from graph_docs_mcp.errors import DocsError
+
+    specs = [{"name": "Sheet1", "rows": [[1]]}, {"name": "S", "header": False, "rows": [[1], [2]], "column_formulas": {"B": f}}]
+    with pytest.raises(DocsError) as e:
+        parse_sheets(specs)
+    assert e.value.kind == "fields_mismatch"
+
+
+@pytest.mark.parametrize(
+    "f",
+    ["=A{r}+$B{r}", "=Data!A{r}*2", "='Pay (€)'!$C{r}", '=IF(A{r}="","x{r}",SUM(A{r}:C{r}))', "=$A$1*A{r}"],
+)
+def test_row_placeholder_valid_uses(f):
+    specs = [
+        {"name": "Data", "rows": [[1]]},
+        {"name": "Pay (€)", "rows": [[1]]},
+        {"name": "S", "rows": [["h"], [1]], "column_formulas": {"D": f}},
+    ]
+    parse_sheets(specs)
+
+
+def test_digits_after_row_placeholder_refused(monkeypatch):
+    from graph_docs_mcp import xlsx_writer
+    from graph_docs_mcp.errors import DocsError
+
+    # a reference that is valid at row 1 but past Excel's row limit at the last row
+    monkeypatch.setattr(xlsx_writer, "EXCEL_MAX_ROW", 3)
+    with pytest.raises(DocsError):
+        parse_sheets([{"name": "S", "header": False, "rows": [[1], [2], [3]], "column_formulas": {"B": "=A{r}9"}}])
+
+
+def test_generated_formula_text_counts_towards_char_cap(monkeypatch):
+    from graph_docs_mcp import xlsx_writer
+    from graph_docs_mcp.errors import DocsError
+
+    monkeypatch.setattr(xlsx_writer, "MAX_TOTAL_CHARS", 1000)
+    long_f = "=" + "+".join(["A{r}"] * 40)  # ~200 chars per generated cell
+    with pytest.raises(DocsError) as e:
+        parse_sheets([{"name": "S", "header": False, "rows": [[1]] * 10, "column_formulas": {"B": long_f}}])
+    assert e.value.kind == "too_large"
+
+
+async def test_append_refused_while_commit_in_progress(tools, drive, monkeypatch):
+    import asyncio
+
+    did = j(await tools.docs_xlsx_begin(OUT))["draft_id"]
+    await tools.docs_xlsx_append(did, [{"name": "S", "rows": [["h"], [1]]}])
+    gate = asyncio.Event()
+    real_create = drive.create_file
+
+    async def slow_create(rel, data):
+        await gate.wait()
+        return await real_create(rel, data)
+
+    monkeypatch.setattr(drive, "create_file", slow_create)
+    commit = asyncio.create_task(tools.docs_xlsx_commit(did))
+    await asyncio.sleep(0.05)
+    r = j(await tools.docs_xlsx_append(did, [{"name": "S", "rows": [[2]]}]))
+    assert r["error"] == "locked" and "commit" in r["message"]
+    gate.set()
+    assert j(await commit)["created"] is True
+
+
+async def test_failed_commit_unlocks_the_draft(tools, drive):
+    etag = j(await tools.docs_write_xlsx(OUT, [{"name": "S", "rows": [["v1"]]}]))["item"]["etag"]
+    did = j(await tools.docs_xlsx_begin(OUT, if_match=etag))["draft_id"]
+    await tools.docs_xlsx_append(did, [{"name": "S", "rows": [["a"]]}])
+    await tools.docs_write_xlsx(OUT, [{"name": "S", "rows": [["v2"]]}], if_match=etag)
+    assert j(await tools.docs_xlsx_commit(did))["error"] == "changed_since_read"
+    assert "error" not in j(await tools.docs_xlsx_append(did, [{"name": "S", "rows": [["b"]]}]))
