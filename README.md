@@ -57,7 +57,7 @@ Environment variables:
 | `docs_fill_template` | Fill `{{KEY}}` placeholders (keys must match exactly, at most 200 fields), write `target.docx` and optionally `target.pdf` |
 | `docs_convert_to_pdf` | Convert a `.docx` to a checked PDF next to it; replacing an existing PDF needs its etag |
 | `docs_replace_text` | Literal find/replace in a `.docx`; up to 50 items, each with `expected_count`, otherwise nothing is written |
-| `docs_write_xlsx` | Write a table as `.xlsx` (values only; text starting with `= + - @` stays text); up to 20 sheets, 20000 rows x 200 columns, 200000 cells in total |
+| `docs_write_xlsx` | Write a workbook as `.xlsx`: up to 20 sheets, 20000 rows x 200 columns, 200000 cells in total; optional fonts, range styles (bold, colours, fills, number formats, wrap), conditional formatting, autofilter, freeze panes; rows with wrapped text are sized to fit. Text starting with `= + - @` stays text unless the sheet sets `formulas: true`; formulas may only reference the same workbook (no external links, DDE, add-in or network/`INDIRECT`-type functions) |
 | `docs_copy` | Copy a file or folder to a new path (create-only; a name clash returns an error) |
 | `docs_move` | Move or rename a file or folder, with `if_match` |
 | `docs_create_folder` | Create a folder |
