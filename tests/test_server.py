@@ -12,6 +12,9 @@ EXPECTED = {
     "docs_convert_to_pdf",
     "docs_replace_text",
     "docs_write_xlsx",
+    "docs_xlsx_begin",
+    "docs_xlsx_append",
+    "docs_xlsx_commit",
     "docs_copy",
     "docs_move",
     "docs_create_folder",
@@ -24,10 +27,10 @@ def _server():
     return build_server(DocsSettings(docs_drive_id="d"), client=FakeDrive())
 
 
-async def test_tool_list_is_exact_10():
+async def test_tool_list_is_exact_13():
     tools = await _server().list_tools()
     assert {t.name for t in tools} == EXPECTED
-    assert len(tools) == 10
+    assert len(tools) == 13
 
 
 async def test_annotations():

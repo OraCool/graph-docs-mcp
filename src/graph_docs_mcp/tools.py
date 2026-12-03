@@ -10,8 +10,9 @@ import asyncio
 import functools
 import json
 import logging
+import secrets
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from typing import Annotated, Any, Awaitable, Callable, Protocol, TypedDict
 
 from pydantic import Field
@@ -27,6 +28,9 @@ log = logging.getLogger(__name__)
 MAX_REPLACEMENTS = 50
 LIST_LIMIT = 500
 MAX_FIELDS = 200
+# Workbook drafts (docs_xlsx_begin / append / commit) live in this process's memory.
+DRAFT_TTL_SECONDS = 1800
+MAX_DRAFTS = 4
 
 # Limits published in the tool input schema; the code checks them again.
 Path = Annotated[str, Field(max_length=MAX_PATH)]
@@ -43,6 +47,7 @@ Fields = Annotated[dict[str, str], Field(max_length=MAX_FIELDS)]
 StampFields = Annotated[
     dict[str, Annotated[str, Field(max_length=stamp.MAX_VALUE)]], Field(max_length=stamp.MAX_FIELDS)
 ]
+DraftId = Annotated[str, Field(min_length=1, max_length=64)]
 Sheets = Annotated[
     list[xlsx_writer.SheetSpec], Field(min_length=1, max_length=xlsx_writer.MAX_SHEETS)
 ]
@@ -58,6 +63,16 @@ class Drive(Protocol):
     async def create_folder(self, rel: str) -> Item: ...
     async def copy(self, src_rel: str, dst_rel: str) -> Item: ...
     async def move(self, src_rel: str, dst_rel: str, if_match: str) -> Item: ...
+
+
+@dataclass
+class _Draft:
+    rel: str
+    if_match: str | None
+    confirm_template_change: bool
+    touched: float
+    committing: bool = False
+    sheets: list[xlsx_writer.SheetSpec] = field(default_factory=list)
 
 
 class _Result(Exception):
@@ -126,6 +141,7 @@ class DocsTools:
     def __init__(self, settings: DocsSettings, client: Drive) -> None:
         self._s = settings
         self._c = client
+        self._drafts: dict[str, _Draft] = {}
 
     # ---- helpers ----------------------------------------------------------
 
@@ -304,7 +320,87 @@ class DocsTools:
         if_match: str | None = None,
         confirm_template_change: bool = False,
     ) -> str:
-        """Write a table as an .xlsx (values only, no formulas). New file, or replace with if_match."""
+        """Write a table as an .xlsx. New file, or replace with if_match."""
+        rel = self._xlsx_target(path, if_match, confirm_template_change)
+        specs = xlsx_writer.parse_sheets(sheets)
+        return await self._publish_xlsx(rel, specs, if_match)
+
+    @_tool
+    async def docs_xlsx_begin(
+        self, path: Path, if_match: str | None = None, confirm_template_change: bool = False
+    ) -> str:
+        """Start a workbook draft that is filled in chunks (docs_xlsx_append) and written by docs_xlsx_commit."""
+        rel = self._xlsx_target(path, if_match, confirm_template_change)
+        existing = await self._maybe_get(rel)
+        if existing is None and if_match:
+            raise DocsError("not_found", "the file does not exist; call without if_match to create it")
+        if existing is not None and not if_match:
+            raise _Result(
+                {
+                    "error": "already_exists",
+                    "message": "the file already exists; pass its etag as if_match to replace it",
+                    "item": item_dict(existing),
+                }
+            )
+        self._purge_drafts()
+        if len(self._drafts) >= MAX_DRAFTS:
+            raise DocsError("too_large", f"at most {MAX_DRAFTS} open drafts; commit one or wait {DRAFT_TTL_SECONDS // 60} minutes")
+        draft_id = secrets.token_urlsafe(16)
+        self._drafts[draft_id] = _Draft(rel, if_match, bool(confirm_template_change), time.monotonic())
+        return _dumps({"draft_id": draft_id, "expires_after_idle_seconds": DRAFT_TTL_SECONDS})
+
+    @_tool
+    async def docs_xlsx_append(self, draft_id: DraftId, sheets: Sheets) -> str:
+        """Add sheets to a draft, or rows to a sheet already in it."""
+        draft = self._draft(draft_id)
+        if draft.committing:
+            raise DocsError("locked", "a commit of this draft is in progress; nothing was added")
+        chunk = xlsx_writer.validate_sheet_list(sheets)
+        merged = list(draft.sheets)
+        index = {s.name.casefold(): i for i, s in enumerate(merged)}
+        for spec in chunk:
+            i = index.get(spec.name.casefold())
+            if i is None:
+                index[spec.name.casefold()] = len(merged)
+                merged.append(spec)
+                continue
+            if spec.model_fields_set - {"name", "rows"}:
+                raise DocsError(
+                    "fields_mismatch", "a sheet's options go in its first chunk; later chunks of it carry name and rows only"
+                )
+            merged[i] = merged[i].model_copy(update={"rows": merged[i].rows + spec.rows})
+        xlsx_writer.check_partial_workbook(merged)
+        draft.sheets = merged  # applied only after every check passed
+        draft.touched = time.monotonic()
+        return _dumps(
+            {
+                "draft_id": draft_id,
+                "sheets": [{"name": s.name, "rows": len(s.rows)} for s in merged],
+                "cells": sum(len(r) for s in merged for r in s.rows),
+            }
+        )
+
+    @_tool
+    async def docs_xlsx_commit(self, draft_id: DraftId, if_match: str | None = None) -> str:
+        """Write the draft as the .xlsx file; on success the draft is removed."""
+        draft = self._draft(draft_id)
+        if not draft.sheets:
+            raise DocsError("fields_mismatch", "the draft has no sheets; add them with docs_xlsx_append")
+        if draft.committing:
+            raise DocsError("locked", "a commit of this draft is already in progress")
+        etag = draft.if_match if if_match is None else if_match
+        self._xlsx_target(draft.rel, etag, draft.confirm_template_change)
+        specs = xlsx_writer.parse_sheets(list(draft.sheets))
+        draft.committing = True  # appends are refused until this commit ends; no await before this line
+        try:
+            out = await self._publish_xlsx(draft.rel, specs, etag)
+        finally:
+            draft.committing = False
+            draft.touched = time.monotonic()
+        self._drafts.pop(draft_id, None)
+        return out
+
+    def _xlsx_target(self, path: str, if_match: str | None, confirm_template_change: bool) -> str:
         rel = normalize_rel_path(path)
         _need_ext(rel, ".xlsx")
         if if_match is not None and not isinstance(if_match, str):
@@ -313,7 +409,9 @@ class DocsTools:
             raise DocsError("changed_since_read", "if_match is empty: pass the etag you read")
         if if_match and self._protected(rel) and not confirm_template_change:
             raise DocsError("protected", "this is a protected template; set confirm_template_change to replace it")
-        specs = xlsx_writer.parse_sheets(sheets)
+        return rel
+
+    async def _publish_xlsx(self, rel: str, specs: list[xlsx_writer.SheetSpec], if_match: str | None) -> str:
         data = await asyncio.to_thread(xlsx_writer.build_xlsx, specs)
         if len(data) > self._s.max_file_bytes:
             raise DocsError("too_large", "the resulting file is too large")
@@ -331,6 +429,18 @@ class DocsTools:
                 }
             )
         return _dumps({"item": item_dict(await self._c.replace_file(rel, data, if_match)), "created": False})
+
+    def _purge_drafts(self) -> None:
+        now = time.monotonic()
+        for k in [k for k, d in self._drafts.items() if now - d.touched > DRAFT_TTL_SECONDS]:
+            del self._drafts[k]
+
+    def _draft(self, draft_id: str) -> _Draft:
+        self._purge_drafts()
+        d = self._drafts.get(draft_id) if isinstance(draft_id, str) else None
+        if d is None:
+            raise DocsError("not_found", "the draft is unknown or expired; start again with docs_xlsx_begin")
+        return d
 
     @_tool
     async def docs_copy(self, source: Path, target: Path) -> str:
